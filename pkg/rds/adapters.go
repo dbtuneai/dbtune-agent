@@ -222,10 +222,12 @@ func (adapter *RDSAdapter) ApplyConfig(ctx context.Context, proposedConfig *agen
 		return err
 	}
 
+	// Kept in a local: GetSystemInfo can replace State.DBInfo while the apply runs.
+	statusBeforeWrite := adapter.State.DBInfo.ParameterGroupStatus
 	adapter.Logger().Infof(
 		"Parameter group %q apply status before write: %s",
 		adapter.State.DBInfo.ParameterGroupName,
-		adapter.State.DBInfo.ParameterGroupStatus,
+		statusBeforeWrite,
 	)
 
 	// aggregate the data from proposedConfig and the current ParameterGroup
@@ -255,7 +257,7 @@ func (adapter *RDSAdapter) ApplyConfig(ctx context.Context, proposedConfig *agen
 	}
 
 	needsRestartFromBefore := applyMethodIsRestart &&
-		adapter.State.DBInfo.ParameterGroupStatus == "pending-reboot"
+		statusBeforeWrite == "pending-reboot"
 
 	if len(changedConfigs) == 0 && !needsRestartFromBefore {
 		adapter.Logger().Info("Parameter group already holds the requested values. Exiting apply.")
@@ -291,27 +293,36 @@ func (adapter *RDSAdapter) ApplyConfig(ctx context.Context, proposedConfig *agen
 	}
 
 	// Check that the values get applied in PostgreSQL.
-	if applyErr := adapter.verifyAppliedSettings(ctx, configs); applyErr != nil {
+	if applyErr := adapter.verifyAppliedSettings(ctx, configs, statusBeforeWrite); applyErr != nil {
 		return applyErr
 	}
 
 	return nil
 }
 
-// Timing for the pg_settings read-back. RDS propagates an immediate change
-// within about a minute; past that it is not coming.
+// Timing for the pg_settings read-back. RDS applies an immediate change to the
+// instance in the background and promises no deadline, so this allows well
+// past the usual minute before calling the apply failed.
 const (
-	pgVerifyTimeout  = 90 * time.Second
-	pgVerifyInterval = 5 * time.Second
+	pgVerifyTimeout     = 5 * time.Minute
+	pgVerifyInterval    = 5 * time.Second
+	applyStatusInterval = 30 * time.Second
+	// Past this, the wait goes on only while RDS reports the change applying.
+	usualApplyTime = 90 * time.Second
 	// For the one-off group read on the failure path.
 	paramGroupReadTimeout = 30 * time.Second
 )
 
+const applyStatusFailed = "failed-to-apply"
+
 // verifyAppliedSettings polls pg_settings until the server reports every value
-// written, and classifies the failure otherwise.
+// written, and classifies the failure otherwise. It stops early when RDS
+// reports that the write failed to apply, or past usualApplyTime unless RDS
+// still reports it applying.
 func (adapter *RDSAdapter) verifyAppliedSettings(
 	ctx context.Context,
 	targets []configInfo,
+	statusBeforeWrite string,
 ) agent.ApplyConfigError {
 	if len(targets) == 0 {
 		return nil
@@ -321,6 +332,13 @@ func (adapter *RDSAdapter) verifyAppliedSettings(
 	defer cancel()
 
 	adapter.Logger().Info("Verifying the new configuration is live in PostgreSQL...")
+
+	// RDS can keep reporting the status from before the write, so a failed-to-apply
+	// that was already there only counts once the status has moved.
+	failureCarriedOver := statusBeforeWrite == applyStatusFailed
+	var lastStatusRead time.Time
+	var stillApplying bool
+	start := time.Now()
 
 	names := getConfigNames(targets)
 	diff := settingsDiff{Missing: names}
@@ -341,13 +359,36 @@ func (adapter *RDSAdapter) verifyAppliedSettings(
 				return nil
 			}
 			adapter.Logger().Infof("Waiting for PostgreSQL to report the new configuration: %s", diff)
+
+			if time.Since(lastStatusRead) >= applyStatusInterval {
+				lastStatusRead = time.Now()
+				status, statusErr := fetchParameterApplyStatus(
+					&adapter.AWSClients, adapter.Config.RDSDatabaseIdentifier, waitCtx)
+				switch {
+				case statusErr != nil:
+					adapter.Logger().Warnf("Could not read the parameter apply status: %v", statusErr)
+				case status != applyStatusFailed:
+					failureCarriedOver = false
+					stillApplying = status == "applying"
+				case !failureCarriedOver && status == applyStatusFailed:
+					return &agent.ConfigApplyError{Err: fmt.Errorf(
+						"RDS reports parameter group %q as failed-to-apply; PostgreSQL does not report the new configuration (%s)",
+						adapter.State.DBInfo.ParameterGroupName, diff,
+					)}
+				}
+			}
 		}
 
+		// Past the usual apply time, keep waiting only while RDS reports the change
+		// applying or still shows the failure from before the write.
+		if time.Since(start) >= usualApplyTime && !stillApplying && !failureCarriedOver {
+			cancel() // ends the wait below
+		}
 		select {
 		case <-waitCtx.Done():
 			return &agent.ConfigApplyError{Err: fmt.Errorf(
 				"timed out after %s waiting for PostgreSQL to report the new configuration (%s); %s",
-				pgVerifyTimeout, diff, adapter.parameterGroupDiagnosis(ctx, targets),
+				time.Since(start).Round(time.Second), diff, adapter.parameterGroupDiagnosis(ctx, targets),
 			)}
 		case <-time.After(pgVerifyInterval):
 		}
@@ -373,9 +414,11 @@ func (adapter *RDSAdapter) parameterGroupDiagnosis(ctx context.Context, targets 
 			name, strings.Join(mismatches, "\n"),
 		)
 	}
+	status, statusErr := fetchParameterApplyStatus(
+		&adapter.AWSClients, adapter.Config.RDSDatabaseIdentifier, ctx)
 	return fmt.Sprintf(
-		"parameter group %q does hold the requested values, but they are not live in the database.",
-		name,
+		"parameter group %q holds the requested values, but %s",
+		name, describeApplyStatus(status, statusErr),
 	)
 }
 
