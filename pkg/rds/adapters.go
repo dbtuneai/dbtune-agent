@@ -304,9 +304,11 @@ func (adapter *RDSAdapter) ApplyConfig(ctx context.Context, proposedConfig *agen
 // instance in the background and promises no deadline, so this allows well
 // past the usual minute before calling the apply failed.
 const (
-	pgVerifyTimeout     = 10 * time.Minute
+	pgVerifyTimeout     = 5 * time.Minute
 	pgVerifyInterval    = 5 * time.Second
 	applyStatusInterval = 30 * time.Second
+	// Past this, the wait goes on only while RDS reports the change applying.
+	usualApplyTime = 90 * time.Second
 	// For the one-off group read on the failure path.
 	paramGroupReadTimeout = 30 * time.Second
 )
@@ -315,7 +317,8 @@ const applyStatusFailed = "failed-to-apply"
 
 // verifyAppliedSettings polls pg_settings until the server reports every value
 // written, and classifies the failure otherwise. It stops early when RDS
-// reports that the write failed to apply.
+// reports that the write failed to apply, or past usualApplyTime unless RDS
+// still reports it applying.
 func (adapter *RDSAdapter) verifyAppliedSettings(
 	ctx context.Context,
 	targets []configInfo,
@@ -334,6 +337,8 @@ func (adapter *RDSAdapter) verifyAppliedSettings(
 	// that was already there only counts once the status has moved.
 	failureCarriedOver := statusBeforeWrite == applyStatusFailed
 	var lastStatusRead time.Time
+	var stillApplying bool
+	start := time.Now()
 
 	names := getConfigNames(targets)
 	diff := settingsDiff{Missing: names}
@@ -364,6 +369,7 @@ func (adapter *RDSAdapter) verifyAppliedSettings(
 					adapter.Logger().Warnf("Could not read the parameter apply status: %v", statusErr)
 				case status != applyStatusFailed:
 					failureCarriedOver = false
+					stillApplying = status == "applying"
 				case !failureCarriedOver && status == applyStatusFailed:
 					return &agent.ConfigApplyError{Err: fmt.Errorf(
 						"RDS reports parameter group %q as failed-to-apply; PostgreSQL does not report the new configuration (%s)",
@@ -373,11 +379,16 @@ func (adapter *RDSAdapter) verifyAppliedSettings(
 			}
 		}
 
+		// Past the usual apply time, keep waiting only while RDS reports the change
+		// applying or still shows the failure from before the write.
+		if time.Since(start) >= usualApplyTime && !stillApplying && !failureCarriedOver {
+			cancel() // ends the wait below
+		}
 		select {
 		case <-waitCtx.Done():
 			return &agent.ConfigApplyError{Err: fmt.Errorf(
 				"timed out after %s waiting for PostgreSQL to report the new configuration (%s); %s",
-				pgVerifyTimeout, diff, adapter.parameterGroupDiagnosis(ctx, targets),
+				time.Since(start).Round(time.Second), diff, adapter.parameterGroupDiagnosis(ctx, targets),
 			)}
 		case <-time.After(pgVerifyInterval):
 		}
